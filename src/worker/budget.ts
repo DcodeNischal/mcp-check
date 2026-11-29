@@ -54,6 +54,22 @@ export function checksAllowedNow(used: UsedToday, now = Date.now()): number {
 }
 
 /**
+ * Runs up to `total` checks, `size` at a time: each wave waits for the last, so no more than `size`
+ * are ever in flight. Stops early when a wave checks nothing (the queue is empty).
+ */
+export async function inWaves<T extends { checked: boolean }>(total: number, size: number, run: () => Promise<T>): Promise<T[]> {
+  const results: T[] = []
+  let left = total
+  while (left > 0) {
+    const wave = await Promise.all(Array.from({ length: Math.min(size, left) }, run))
+    results.push(...wave)
+    left -= wave.length
+    if (!wave.some((r) => r.checked)) break
+  }
+  return results
+}
+
+/**
  * Add a cron run's checks and row writes to today's totals: one write per run, and none when the
  * run did nothing. Only the cron run writes this, once at its end.
  */
