@@ -144,12 +144,13 @@ describe('registry sync', () => {
 describe('daily budgets', () => {
   it('spread checks evenly across the day and stop at the write budget', () => {
     const at = (time: string) => Date.parse(`2026-11-24T${time}Z`)
-    expect(DAILY_CHECK_BUDGET).toBe(600)
+    expect(DAILY_CHECK_BUDGET).toBe(2_000)
+    expect(DAILY_WRITE_BUDGET).toBe(40_000)
     expect(checksAllowedNow({ checks: 0, rows: 0 }, at('00:00:00'))).toBe(1)
-    expect(checksAllowedNow({ checks: 0, rows: 0 }, at('12:00:00'))).toBe(301)
-    expect(checksAllowedNow({ checks: 301, rows: 0 }, at('12:00:00'))).toBe(0)
-    expect(checksAllowedNow({ checks: 599, rows: 0 }, at('23:59:59'))).toBe(1)
-    expect(checksAllowedNow({ checks: 600, rows: 0 }, at('23:59:59'))).toBe(0)
+    expect(checksAllowedNow({ checks: 0, rows: 0 }, at('12:00:00'))).toBe(1001)
+    expect(checksAllowedNow({ checks: 1001, rows: 0 }, at('12:00:00'))).toBe(0)
+    expect(checksAllowedNow({ checks: 1999, rows: 0 }, at('23:59:59'))).toBe(1)
+    expect(checksAllowedNow({ checks: 2000, rows: 0 }, at('23:59:59'))).toBe(0)
     expect(checksAllowedNow({ checks: 0, rows: DAILY_WRITE_BUDGET }, at('12:00:00'))).toBe(0)
   })
 
