@@ -16,7 +16,7 @@ import { checksAllowedNow, inWaves, overBudget, recordUsage, usedToday, WriteMet
 import { rateKey, targetKey, withinLimit } from './ratelimit'
 import { directoryPage, refreshSnapshotIfDue, sitemapEntries } from './directory'
 import { looksSecret } from '../security/secret-url'
-import { refreshStatsIfDue, storedStats } from './stats'
+import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
 import { backfillToolsText, embedPending, searchServers } from './search'
 import { blockServer, canonicalUrl, dueForRecheck, listedIds, listServers, loadGrade, loadReport, PAGE_SIZE, recordFailure, saveReport, serverId, serverUrl, signReport, verifyReceipt } from './store'
 import { checkTarget, reserveZone } from '../security/target'
@@ -334,6 +334,19 @@ app.get('/api/stats', async (c) => {
   const hit = await cache.match(key)
   if (hit) return hit
   const res = c.json(await storedStats(c.env.DB), 200, { 'Cache-Control': 'public, max-age=300', 'Access-Control-Allow-Origin': '*' })
+  c.executionCtx.waitUntil(cache.put(key, res.clone()))
+  return res
+})
+
+// The same numbers over time: one entry a day (the day's last refresh), oldest first, up to a year.
+// Cached for an hour; reading it costs at most one row per day of history.
+app.get('/api/stats/history', async (c) => {
+  const cache = (caches as unknown as { default: Cache }).default
+  const key = new Request(new URL('/api/stats/history', c.req.url))
+  const hit = await cache.match(key)
+  if (hit) return hit
+  const days = await statsHistory(c.env.DB)
+  const res = c.json({ ok: true, days }, 200, { 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*' })
   c.executionCtx.waitUntil(cache.put(key, res.clone()))
   return res
 })

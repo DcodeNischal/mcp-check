@@ -10,6 +10,7 @@ import { finishSignIn } from '../src/worker/oauth'
 import { consumeChallenge, createChallenge } from '../src/worker/owners'
 import { loadPrivateReport, savePrivateReport } from '../src/worker/private'
 import { nextCandidates, syncStep } from '../src/worker/registry'
+import { directoryStats, refreshStatsIfDue, statsHistory, toolWrites } from '../src/worker/stats'
 import { saveReport, serverId } from '../src/worker/store'
 
 /** Just enough of the D1 API over node:sqlite for the code under test. */
@@ -391,5 +392,43 @@ describe('the check queue', () => {
     } finally {
       raw.prepare(`DELETE FROM registry WHERE url IN (${urls.map(() => '?').join(',')})`).run(...urls)
     }
+  })
+})
+
+describe('what a server’s tools can do', () => {
+  const tool = (annotations?: Record<string, unknown>) => ({ name: 't', description: 'd', ...(annotations ? { annotations } : {}) })
+  it('sorts servers by their tools’ annotations, with the spec’s default for tools that don’t say', () => {
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool({ readOnlyHint: true })] })).toBe(0)
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool({ readOnlyHint: false })] })).toBe(1)
+    expect(toolWrites({ tools: [tool({ destructiveHint: true })] })).toBe(1)
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true }), tool()] })).toBe(2)
+    expect(toolWrites({ tools: [] })).toBeNull()
+    expect(toolWrites({ tools: [tool({ readOnlyHint: true })], partial: true })).toBeNull()
+  })
+
+  it('cross with accepting any website in the stats, and each refresh keeps the day’s numbers', async () => {
+    const openOrigin = { id: 'security.origin', category: 'security' as const, title: 'Rejects requests from other websites', status: 'fail' as const, weight: 3, detail: 'accepted' }
+    const servers = [
+      { url: 'https://w1.example/mcp', tools: [tool({ destructiveHint: true })] },
+      { url: 'https://w2.example/mcp', tools: [tool()] },
+      { url: 'https://w3.example/mcp', tools: [tool({ readOnlyHint: true })] },
+    ]
+    for (const s of servers) {
+      await saveReport(DB, await serverId(s.url), s.url, report({ url: s.url, tools: s.tools, checks: [openOrigin], checkedAt: '2026-12-01T00:00:00.000Z' }), { list: true })
+    }
+    expect(raw.prepare(`SELECT tool_writes FROM servers WHERE url LIKE 'https://w%.example/mcp' ORDER BY url`).all()).toEqual([{ tool_writes: 1 }, { tool_writes: 2 }, { tool_writes: 0 }])
+
+    const stats = await directoryStats(DB)
+    expect(stats.originOpen).toMatchObject({ canWrite: 1, unannotated: 1, readOnly: 1, unknown: 0 })
+    expect(stats.originOpen!.total).toBeGreaterThanOrEqual(3)
+
+    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    expect(await refreshStatsIfDue(DB)).toBe(true)
+    const history = await statsHistory(DB)
+    expect(history.at(-1)).toMatchObject({ day: new Date().toISOString().slice(0, 10), listed: stats.listed, originOpen: stats.originOpen })
+    // A second refresh the same day rewrites the day's row rather than adding one.
+    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    await refreshStatsIfDue(DB)
+    expect((await statsHistory(DB)).length).toBe(history.length)
   })
 })
