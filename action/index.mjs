@@ -1172,6 +1172,7 @@ function pick(obj, keys) {
 
 // cli/src/format.ts
 var WEB = "https://mcp.nischaldhakal.com.np";
+var REPO = "https://github.com/DcodeNischal/mcp-check";
 var GRADES = ["A", "B", "C", "D", "F"];
 function verdict(report, o) {
   if (!report.connected && !report.auth) return { exitCode: 2, message: `Couldn't check the server: ${report.error ?? "it did not respond as an MCP server."}` };
@@ -1230,6 +1231,7 @@ function renderText(report, o, v) {
   out.push("", `  ${tone.pass(`${n.pass} passed`)} \xB7 ${tone.warn(`${n.warn} warning${n.warn === 1 ? "" : "s"}`)} \xB7 ${tone.fail(`${n.fail} failed`)}${o.verbose ? "" : dim("  (-v lists passing checks)")}`);
   const link = webLink(report.url);
   if (link) out.push(`  ${dim("On the web:")} ${link}`);
+  out.push(`  ${dim("How grading works:")} ${WEB}/methodology  ${dim("\xB7 Source and issues:")} ${REPO}`);
   out.push("");
   if (v && v.message !== "Done.") out.push(v.exitCode === 0 ? tone.pass(safe(v.message)) : tone.fail(safe(v.message)), "");
   return out.join("\n");

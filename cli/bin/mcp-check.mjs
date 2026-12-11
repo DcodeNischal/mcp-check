@@ -1170,6 +1170,7 @@ function pick(obj, keys) {
 
 // cli/src/format.ts
 var WEB = "https://mcp.nischaldhakal.com.np";
+var REPO = "https://github.com/DcodeNischal/mcp-check";
 var GRADES = ["A", "B", "C", "D", "F"];
 var USAGE = `Usage: mcp-check <url> [options]
 
@@ -1328,6 +1329,7 @@ function renderText(report, o, v) {
   out.push("", `  ${tone.pass(`${n.pass} passed`)} \xB7 ${tone.warn(`${n.warn} warning${n.warn === 1 ? "" : "s"}`)} \xB7 ${tone.fail(`${n.fail} failed`)}${o.verbose ? "" : dim("  (-v lists passing checks)")}`);
   const link = webLink(report.url);
   if (link) out.push(`  ${dim("On the web:")} ${link}`);
+  out.push(`  ${dim("How grading works:")} ${WEB}/methodology  ${dim("\xB7 Source and issues:")} ${REPO}`);
   out.push("");
   if (v && v.message !== "Done.") out.push(v.exitCode === 0 ? tone.pass(safe(v.message)) : tone.fail(safe(v.message)), "");
   return out.join("\n");
@@ -1366,7 +1368,7 @@ function renderMarkdown(report, v) {
 async function main() {
   const parsed = parseArgs(process.argv.slice(2), process.env);
   if (parsed.kind === "help") return print(USAGE, 0);
-  if (parsed.kind === "version") return print("0.1.3", 0);
+  if (parsed.kind === "version") return print("0.1.4", 0);
   if (parsed.kind === "error") return print(`${parsed.message}
 
 ${USAGE}`, 2, true);
