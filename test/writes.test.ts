@@ -187,6 +187,12 @@ describe('daily budgets', () => {
     await inWaves(3, 4, paced.run)
     expect(paced.stats()).toEqual({ calls: 3, most: 3 })
     expect(await inWaves(0, 4, paced.run)).toEqual([])
+
+    // Each check gets its slot in the whole run, so the first slots can be kept for re-checks and
+    // checks running together take different servers.
+    const slots: number[] = []
+    await inWaves(8, 4, async (slot) => (slots.push(slot), { checked: true }))
+    expect(slots.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7])
   })
 
   it('record a run in one write (none when it did nothing), and start again each day', async () => {
@@ -351,5 +357,39 @@ describe('old alert events', () => {
     for (const at of [old, old, recent]) raw.prepare(`INSERT INTO events (server_id, type, at) VALUES ('prune-test', 'listed', ?)`).run(at)
     await pruneEvents(DB)
     expect(raw.prepare(`SELECT at FROM events WHERE server_id = 'prune-test'`).all()).toEqual([{ at: recent }])
+  })
+})
+
+describe('the check queue', () => {
+  it('a mass registration on one host doesn’t starve the rest, and picking reads the index', async () => {
+    // 100 entries on one host imported first, then 100 on 100 different hosts: the shape that left
+    // each cron run with one server to check while the queue was in import order.
+    const insert = raw.prepare(`INSERT INTO registry (url, id, host, registry_name, first_seen_at, last_seen_at) VALUES (?, ?, ?, ?, ?, ?)`)
+    const urls: string[] = []
+    for (let i = 0; i < 200; i++) {
+      const host = i < 100 ? 'flood.example' : `h${i}.example`
+      const url = `https://${host}/mcp/${i}`
+      urls.push(url)
+      insert.run(url, await serverId(url), host, `io.example/q${i}`, `2026-01-01T00:00:00.${String(i).padStart(3, '0')}Z`, '2026-01-01T00:00:00Z')
+    }
+    try {
+      // In import order, the next ten are all the flooding host: one server per pick.
+      const importOrder = raw.prepare(`SELECT host FROM registry WHERE status = 'pending' AND url IN (${urls.map(() => '?').join(',')}) ORDER BY attempts, first_seen_at LIMIT 10`).all(...urls) as { host: string }[]
+      expect(new Set(importOrder.map((r) => r.host)).size).toBe(1)
+
+      const picked = (await nextCandidates(DB, 4)).filter((c) => urls.includes(c.url))
+      expect(picked).toHaveLength(4)
+      expect(new Set(picked.map((c) => c.host)).size).toBe(4)
+
+      // Read in index order: no sort over the whole queue, so each pick reads a handful of rows.
+      const plan = raw.prepare(`EXPLAIN QUERY PLAN SELECT r.url FROM registry r INDEXED BY registry_queue_spread LEFT JOIN servers s ON s.id = r.id
+        WHERE r.status = 'pending' AND (r.last_attempt_at IS NULL OR r.last_attempt_at < ?) AND (s.id IS NULL OR s.blocked = 0)
+        ORDER BY r.attempts ASC, r.id ASC LIMIT 10`).all('2026-01-01T00:00:00Z') as { detail: string }[]
+      const details = plan.map((p) => p.detail).join(' | ')
+      expect(details).toMatch(/registry_queue_spread/)
+      expect(details).not.toMatch(/TEMP B-TREE FOR ORDER BY/)
+    } finally {
+      raw.prepare(`DELETE FROM registry WHERE url IN (${urls.map(() => '?').join(',')})`).run(...urls)
+    }
   })
 })

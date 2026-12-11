@@ -279,6 +279,14 @@ export const MIGRATIONS: string[][] = [
     // Reports made with credentials now live in private_reports only.
     `DELETE FROM servers WHERE authenticated = 1 AND listed = 0`,
   ],
+  [
+    // The queue in hashed-id order instead of import order. Mass registrations (thousands of entries
+    // on one host) were imported back to back, so the next ten queued were all one host and each run
+    // could only check one or two servers (one per host). Hashed ids spread every host's entries
+    // through the queue. Building the index writes one row per registry entry, once.
+    `CREATE INDEX IF NOT EXISTS registry_queue_spread ON registry (status, attempts, id)`,
+    `DROP INDEX IF EXISTS registry_queue`,
+  ],
 ]
 
 async function migrate(db: D1Database) {
