@@ -4,7 +4,7 @@
       <p class="font-mono text-[11px] uppercase tracking-[0.3em] text-emerald-300">Directory</p>
       <h1 id="dir-title" class="mt-4 text-4xl font-light tracking-tight md:text-5xl">Public MCP servers, graded.</h1>
       <p class="mt-4 text-base leading-relaxed text-silver">
-        Every server here was checked by MCP Check and is re-checked every week. Public servers from the
+        Every server here was checked by MCP Check and is re-checked regularly, oldest reports first (<RouterLink to="/methodology" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">how grading works</RouterLink>). Public servers from the
         <a href="https://registry.modelcontextprotocol.io" target="_blank" rel="noopener" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">official MCP Registry</a>
         are added automatically.
         Want yours listed? <RouterLink to="/" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">Check it</RouterLink>, then share it to the directory.
