@@ -1112,7 +1112,11 @@ async function probeChecks(client) {
     const method = client.era === "modern" ? "server/discover" : "tools/list";
     const foreign = await client.request(method, {}, void 0, { Origin: FOREIGN_ORIGIN });
     const s = foreign.exchange.status;
-    out.push(s === 403 ? { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "pass", weight: 3, detail: "A request with a foreign Origin header was refused with 403." } : { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: s !== void 0 && s >= 400 ? "pass" : "fail", weight: 3, detail: s !== void 0 && s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : "A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.", ...s !== void 0 && s < 400 ? { fix: "Validate the Origin header and return 403 when it isn't an origin you trust." } : {} });
+    if (s === void 0) {
+      out.push({ id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "skip", weight: 3, detail: "Not tested: a request with a foreign Origin header got no response (it timed out or the connection failed). Run the check again." });
+      return out;
+    }
+    out.push(s === 403 ? { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: "pass", weight: 3, detail: "A request with a foreign Origin header was refused with 403." } : { id: "security.origin", category: "security", title: "Rejects requests from other websites", status: s >= 400 ? "pass" : "fail", weight: 3, detail: s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : "A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.", ...s < 400 ? { fix: "Validate the Origin header and return 403 when it isn't an origin you trust." } : {} });
   }
   return out;
 }
