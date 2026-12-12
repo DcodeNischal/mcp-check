@@ -18,7 +18,7 @@ import { directoryPage, filtersFrom, offeredFilters, refreshSnapshotIfDue, sitem
 import { PAGE_TITLES } from '../page-titles'
 import { looksSecret } from '../security/secret-url'
 import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
-import { backfillToolsText, backfillToolWrites, embedPending, searchServers } from './search'
+import { backfillToolsText, backfillToolWrites, embedPending, regradeTouched, searchServers } from './search'
 import { blockServer, canonicalUrl, dueForRecheck, listedIds, listServers, loadGrade, loadReport, PAGE_SIZE, recordFailure, saveReport, serverId, serverUrl, signReport, verifyReceipt } from './store'
 import { checkTarget, reserveZone } from '../security/target'
 import { verifyTurnstile, type TurnstileEnv } from './turnstile'
@@ -549,6 +549,17 @@ async function tick(rawEnv: Env) {
       },
       (err) => console.error('tool writes backfill failed', String(err)),
     )
+    // Every fifteen minutes, so it doesn't crowd checks out of the day's write budget.
+    if (now.getUTCMinutes() % 15 < 5) {
+      const regraded = env.CHECKER ? env.CHECKER.regrade() : regradeTouched(env.DB).then((n) => ({ n, rows: 0 }))
+      await Promise.resolve(regraded).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.n) console.log('regraded', r.n)
+        },
+        (err) => console.error('regrading failed', String(err)),
+      )
+    }
     if (hourly) {
       // Unpacking older reports takes CPU, so it runs in its own invocation.
       const backfill = env.CHECKER ? env.CHECKER.backfill() : backfillToolsText(env.DB).then((n) => ({ n, rows: 0 }))
@@ -648,6 +659,13 @@ export class Checker extends WorkerEntrypoint<Env> {
   async backfillWrites(): Promise<{ n: number; rows: number }> {
     const meter = new WriteMeter()
     const n = await backfillToolWrites(meter.db(this.env.DB))
+    return { n, rows: meter.rows }
+  }
+
+  /** Apply the newest grading rules to a few stored reports they might change. */
+  async regrade(): Promise<{ n: number; rows: number }> {
+    const meter = new WriteMeter()
+    const n = await regradeTouched(meter.db(this.env.DB))
     return { n, rows: meter.rows }
   }
 

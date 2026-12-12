@@ -119,14 +119,14 @@ const groups = [
       { id: 'tools.annotations', title: 'Tools say whether they change things', weight: 2, what: 'Every tool declares readOnlyHint or destructiveHint (a warning, never a failure).' },
       { id: 'tools.output-schema', title: 'Output schemas are valid', weight: 1, what: 'Any declared output schema is valid.' },
       { id: 'tools.size', title: 'Tool list fits in an agent’s context', weight: 1, what: 'Tool definitions up to 30 KB pass, up to 100 KB warn, larger fail.' },
-      { id: 'tools.unknown-tool', title: 'Handles calls to unknown tools', weight: 1, what: 'Calling a tool that doesn’t exist returns a clear error.' },
+      { id: 'tools.unknown-tool', title: 'Handles calls to unknown tools', weight: 1, what: 'Calling a tool that doesn’t exist returns a clear error. Not tested if the server wants sign-in or payment before any call.' },
     ],
   },
   {
     name: 'Security',
     checks: [
       { id: 'security.https', title: 'Served over HTTPS', weight: 3, what: 'The endpoint uses HTTPS. Failing holds the grade at B.' },
-      { id: 'security.origin', title: 'Rejects requests from other websites', weight: 3, what: 'A request with a foreign Origin header is refused (the spec says servers must validate Origin).' },
+      { id: 'security.origin', title: 'Rejects requests from other websites', weight: 3, what: 'A request with a foreign Origin header is refused while the same request without it works (the spec says servers must validate Origin).' },
       { id: 'security.error-leaks', title: 'Errors don’t leak internals', weight: 2, what: 'Error responses carry no stack traces or internal paths. Failing holds the grade at B.' },
     ],
   },

@@ -2,7 +2,7 @@
 // counting every row each operation changes, triggers and the search index included. The free plan
 // allows 100,000 row writes a day, so writes that change nothing must cost nothing.
 import { DatabaseSync } from 'node:sqlite'
-import { beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { Report } from '../src/checks/types'
 import { checksAllowedNow, DAILY_CHECK_BUDGET, DAILY_WRITE_BUDGET, inWaves, recordUsage, usedToday, WriteMeter } from '../src/worker/budget'
 import { clearWebhooks, pruneEvents, subscribe } from '../src/worker/alerts'
@@ -11,7 +11,7 @@ import { consumeChallenge, createChallenge } from '../src/worker/owners'
 import { loadPrivateReport, savePrivateReport } from '../src/worker/private'
 import { nextCandidates, syncStep } from '../src/worker/registry'
 import { directoryStats, refreshStatsIfDue, statsHistory, toolWrites } from '../src/worker/stats'
-import { backfillToolWrites } from '../src/worker/search'
+import { backfillToolWrites, regradeTouched } from '../src/worker/search'
 import { saveReport, serverId } from '../src/worker/store'
 
 /** Just enough of the D1 API over node:sqlite for the code under test. */
@@ -63,7 +63,7 @@ const report = (over: Partial<Report> = {}): Report => ({
   era: 'modern', version: '2026-07-28', steps: [], prompts: [], resources: [], resourceTemplates: [],
   tools: [{ name: 'send_email', description: 'Send an email to someone.' }],
   checks: [{ id: 'protocol.era', category: 'protocol', title: 'Speaks the current spec', status: 'pass', weight: 3, detail: 'ok' }],
-  score: 100, grade: 'A', gradingVersion: 2, ...over,
+  score: 100, grade: 'A', gradingVersion: 3, ...over,
 })
 const registry = { registryName: 'com.example/mail', description: 'Sends mail.', repositoryUrl: null, websiteUrl: null }
 const URL_ = 'https://mcp.example.com/mcp'
@@ -355,6 +355,47 @@ describe('directory pages', () => {
     const entries = await sitemapEntries(DB, URL_)
     expect(entries.find((e) => e.id === snap.rows.slice(0, 12))?.date).toMatch(/^20\d\d-\d\d-\d\d$/)
     expect(entries).toContainEqual({ id: await id(1), date: '2026-12-02' })
+  })
+})
+
+
+describe('regrading under the third rules', () => {
+  afterAll(() => void raw.prepare(`DELETE FROM servers WHERE url LIKE 'https://%.regrade.example/mcp'`).run())
+  const unknownTool = (status: 'pass' | 'fail', detail: string) => ({ id: 'tools.unknown-tool', category: 'tools' as const, title: 'Handles calls to unknown tools', status, weight: 1, detail })
+  const origin = (status: 'pass' | 'fail') => ({ id: 'security.origin', category: 'security' as const, title: 'Rejects requests from other websites', status, weight: 3, detail: 'A request with a foreign Origin header was refused with 403.' })
+  const save = async (name: string, over: Partial<Report>) => {
+    const url = `https://${name}.regrade.example/mcp`
+    const id = await serverId(url)
+    await saveReport(DB, id, url, report({ url, gradingVersion: 2, ...over }), { list: true })
+    return { id, url }
+  }
+  const events = (id: string) => raw.prepare(`SELECT type, prev_grade, grade FROM events WHERE server_id = ? AND type = 'grade_changed'`).all(id)
+
+  it('corrects stored reports once, without calling it a grade change', async () => {
+    const refused = await save('refused', { score: 75, grade: 'C', checks: [origin('fail'), unknownTool('fail', "Calling a tool that doesn't exist got HTTP 401.")] })
+    const real = await save('real', { score: 0, grade: 'F', checks: [origin('fail'), unknownTool('fail', 'Calling a tool that doesn\'t exist "succeeded".')] })
+    const untouched = await save('untouched', { score: 25, grade: 'F', checks: [origin('fail'), unknownTool('pass', 'ok')] })
+    raw.prepare(`DELETE FROM settings WHERE key = 'regrade_3_position'`).run()
+    let changed = 0
+    for (let i = 0; i < 20; i++) changed += await regradeTouched(DB, 5)
+    expect(changed).toBe(1)
+    const row = (id: string) => raw.prepare(`SELECT grade, score, grading_version AS v, instr(issues, 'unknown-tool') > 0 AS listed FROM servers WHERE id = ?`).get(id)
+    expect(row(refused.id)).toEqual({ grade: 'F', score: 0, v: 3, listed: 0 })
+    expect(row(real.id)).toEqual({ grade: 'F', score: 0, v: 3, listed: 1 })
+    // Nothing the new rules could change: not even read.
+    expect(row(untouched.id)).toMatchObject({ v: 2 })
+    expect(events(refused.id)).toEqual([])
+    expect(raw.prepare(`SELECT value FROM settings WHERE key = 'regrade_3_position'`).get()).toEqual({ value: 'done' })
+  })
+
+  it('still records real grade changes for servers the new rules don’t touch', async () => {
+    const plain = await save('plain', { score: 85, grade: 'B', checks: [origin('fail'), unknownTool('pass', 'ok')] })
+    await saveReport(DB, plain.id, plain.url, report({ url: plain.url, checkedAt: '2027-01-01T00:00:00.000Z', score: 95, grade: 'A', checks: [origin('pass')] }), { list: true })
+    expect(events(plain.id)).toEqual([{ type: 'grade_changed', prev_grade: 'B', grade: 'A' }])
+    // This one's stored grade might only differ because of the rules, so its first new grade is silent.
+    const touched = await save('touched', { score: 85, grade: 'B', checks: [origin('pass')] })
+    await saveReport(DB, touched.id, touched.url, report({ url: touched.url, checkedAt: '2027-01-01T00:00:00.000Z', score: 95, grade: 'A', checks: [origin('pass')] }), { list: true })
+    expect(events(touched.id)).toEqual([])
   })
 })
 

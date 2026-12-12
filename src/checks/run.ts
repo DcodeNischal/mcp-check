@@ -196,6 +196,10 @@ function protocolChecks(conn: Awaited<ReturnType<McpClient['connect']>>, log: Ex
 async function probeChecks(client: McpClient): Promise<CheckResult[]> {
   const out: CheckResult[] = []
 
+  // First, while the session is fresh: some servers end it after refusing one of the calls below, and
+  // would then refuse this request whatever its Origin.
+  const origin = client.era === 'legacy-sse' ? undefined : await originCheck(client)
+
   const unknown = await client.request('mcp-check/unknown-method')
   if (unknown.error?.code === ERROR.methodNotFound) {
     out.push({ id: 'protocol.unknown-method', category: 'protocol', title: 'Rejects unknown methods properly', status: 'pass', weight: 2, detail: 'An unknown method gets JSON-RPC error -32601.' })
@@ -209,29 +213,52 @@ async function probeChecks(client: McpClient): Promise<CheckResult[]> {
   const isErrorResult = call.result?.isError === true
   if (call.error?.code === ERROR.invalidParams || isErrorResult) {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'pass', weight: 1, detail: call.error ? 'Calling a tool that doesn\'t exist returns error -32602.' : 'Calling a tool that doesn\'t exist returns an isError result.' })
+  } else if (!call.result && REFUSED_FIRST[call.exchange.status ?? 0]) {
+    out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'skip', weight: 1, detail: `Not tested: ${REFUSED_FIRST[call.exchange.status ?? 0]}, so the call was refused (HTTP ${call.exchange.status}) before its name was looked at.` })
   } else if (call.error) {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'warn', weight: 1, detail: `Calling a tool that doesn't exist returns error ${call.error.code} (the spec uses -32602).`, fix: 'Return -32602 for unknown tool names.' })
   } else {
     out.push({ id: 'tools.unknown-tool', category: 'tools', title: 'Handles calls to unknown tools', status: 'fail', weight: 1, detail: call.result ? 'Calling a tool that doesn\'t exist "succeeded".' : `Calling a tool that doesn't exist got ${describeExchange(call.exchange)}.`, fix: 'Return a JSON-RPC error -32602 for unknown tool names.' })
   }
 
-  // Servers MUST reject requests from foreign web origins (protects against DNS rebinding).
-  if (client.era !== 'legacy-sse') {
-    const method = client.era === 'modern' ? 'server/discover' : 'tools/list'
-    const foreign = await client.request(method, {}, undefined, { Origin: FOREIGN_ORIGIN })
-    const s = foreign.exchange.status
-    // No answer at all (timeout, dropped connection) isn't acceptance: report it as not tested rather
-    // than as a server that accepted the foreign origin. Skipped checks don't count toward the grade.
-    if (s === undefined) {
-      out.push({ id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'skip', weight: 3, detail: 'Not tested: a request with a foreign Origin header got no response (it timed out or the connection failed). Run the check again.' })
-      return out
-    }
-    out.push(s === 403
-      ? { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: 'pass', weight: 3, detail: 'A request with a foreign Origin header was refused with 403.' }
-      // The spec says servers MUST validate Origin, so accepting a foreign one fails.
-      : { id: 'security.origin', category: 'security', title: 'Rejects requests from other websites', status: s >= 400 ? 'pass' : 'fail', weight: 3, detail: s >= 400 ? `A request with a foreign Origin header was refused (HTTP ${s}).` : 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', ...(s < 400 ? { fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' } : {}) })
-  }
+  if (origin) out.push(origin)
   return out
+}
+
+/** Refusals that say nothing about how a server treats an unknown tool name. */
+const REFUSED_FIRST: Record<number, string> = {
+  401: 'this server lists its tools openly but needs sign-in to call one',
+  402: 'this server lists its tools openly but needs payment to call one',
+  403: 'this server lists its tools openly but doesn\'t let everyone call them',
+  429: 'the server was limiting requests',
+}
+
+/**
+ * Servers MUST reject requests from foreign web origins (it protects against DNS rebinding), with 403.
+ * Any other refusal could have another cause: a lost session answers 404, a rate limit 429. So the same
+ * request is sent again without the Origin, and once more with it: only a server that answers the first
+ * and refuses the second is refusing the origin.
+ */
+async function originCheck(client: McpClient): Promise<CheckResult> {
+  const base = { id: 'security.origin', category: 'security' as const, title: 'Rejects requests from other websites', weight: 3 }
+  const ask = async (headers: Record<string, string> = {}) => (await client.request(client.era === 'modern' ? 'server/discover' : 'tools/list', {}, undefined, headers)).exchange.status
+  const foreign = { Origin: FOREIGN_ORIGIN }
+  // Not tested rather than failed: skipped checks don't count toward the grade.
+  const untested = (why: string): CheckResult => ({ ...base, status: 'skip', detail: `Not tested: ${why} Run the check again.` })
+  const silent = 'a request with a foreign Origin header got no response (it timed out or the connection failed).'
+
+  let status = await ask(foreign)
+  if (status === undefined) return untested(silent)
+  if (status >= 400 && status !== 403) {
+    const plain = await ask()
+    if (plain === undefined || plain >= 400) return untested(`a request with a foreign Origin header was refused (HTTP ${status}), but the same request without it failed too (${plain === undefined ? 'no response' : `HTTP ${plain}`}).`)
+    status = await ask(foreign)
+    if (status === undefined) return untested(silent)
+  }
+  if (status === 403) return { ...base, status: 'pass', detail: 'A request with a foreign Origin header was refused with 403.' }
+  if (status >= 400) return { ...base, status: 'pass', detail: `A request with a foreign Origin header was refused (HTTP ${status}), and the same request without it was answered.` }
+  // The spec says servers MUST validate Origin, so accepting a foreign one fails.
+  return { ...base, status: 'fail', detail: 'A request with a foreign Origin header was accepted. Browsers on any website could send requests to this server.', fix: 'Validate the Origin header and return 403 when it isn\'t an origin you trust.' }
 }
 
 // --- security & speed ------------------------------------------------------------------

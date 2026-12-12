@@ -6,7 +6,7 @@ import type { Report } from '../checks/types'
 import { narrowSql, S_COLUMNS, type Narrowing } from './directory'
 import { issuesOf, toolWrites } from './stats'
 import { GRADING_VERSION, regrade } from '../checks/grade'
-import { ensureSchema, gunzip, gzip, type DirectoryEntry } from './store'
+import { ensureSchema, gunzip, gzip, touchedByRules3, type DirectoryEntry } from './store'
 
 export interface SearchEnv {
   DB: D1Database
@@ -177,7 +177,8 @@ export async function searchServers(env: SearchEnv, q: SearchQuery): Promise<Sea
 
 /**
  * Bring older stored reports up to date, a few at a time: fill in tool text and issues for servers
- * saved before those columns existed, and regrade reports graded under earlier rules. Saving tool
+ * saved before those columns existed, and regrade reports graded under the first rules (later rules
+ * touch few servers, which regradeTouched looks for). Saving tool
  * text fires the triggers that update the keyword index and mark the server for re-embedding.
  */
 export async function backfillToolsText(db: D1Database, limit = 10): Promise<number> {
@@ -186,8 +187,8 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
   const done = await db.prepare(`SELECT value FROM settings WHERE key = 'backfill_done'`).first<string>('value')
   if (done === String(GRADING_VERSION)) return 0
   const { results } = await db
-    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < ?2) AND listed = 1 AND blocked = 0 LIMIT ?1`)
-    .bind(limit, GRADING_VERSION)
+    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < 2) AND listed = 1 AND blocked = 0 LIMIT ?1`)
+    .bind(limit)
     .all<{ id: string; report: ArrayBuffer | number[] }>()
   if (!results.length) {
     await db.prepare(`INSERT INTO settings (key, value) VALUES ('backfill_done', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`).bind(String(GRADING_VERSION)).run()
@@ -208,24 +209,59 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
 }
 
 /**
- * Fill in what older servers' tools can do (see toolWrites in stats.ts), a few per cron run, in one
- * pass over the directory. The pass remembers where it got to, so a run reads only the next few
- * servers instead of scanning for gaps, and it writes one row per server plus its position. The
- * position moves before the reports are unpacked: a batch that runs out of CPU is skipped, and
- * filled when those servers are re-checked, rather than tried forever. Returns how many it filled.
+ * The next few servers in a single pass over the directory, in id order. The pass remembers where it
+ * got to, so a run reads only the next few servers instead of scanning for what's left. The position
+ * moves before the reports are unpacked: a batch that runs out of CPU is skipped, and caught up when
+ * those servers are re-checked, rather than tried forever. Empty once the pass is done.
  */
-export async function backfillToolWrites(db: D1Database, limit = 10): Promise<number> {
+async function nextInPass(db: D1Database, key: string, where: string, limit: number): Promise<{ id: string; report: ArrayBuffer | number[] }[]> {
   await ensureSchema(db)
-  const position = (await db.prepare(`SELECT value FROM settings WHERE key = 'tool_writes_position'`).first<string>('value')) ?? ''
-  if (position === 'done') return 0
+  const position = (await db.prepare(`SELECT value FROM settings WHERE key = ?1`).bind(key).first<string>('value')) ?? ''
+  if (position === 'done') return []
   const { results } = await db
-    .prepare(`SELECT id, report FROM servers WHERE id > ?1 AND tool_writes IS NULL AND partial = 0 AND tools_count > 0 ORDER BY id LIMIT ?2`)
+    .prepare(`SELECT id, report FROM servers WHERE id > ?1 AND ${where} ORDER BY id LIMIT ?2`)
     .bind(position, limit)
     .all<{ id: string; report: ArrayBuffer | number[] }>()
   await db
-    .prepare(`INSERT INTO settings (key, value) VALUES ('tool_writes_position', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`)
-    .bind(results.at(-1)?.id ?? 'done')
+    .prepare(`INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = ?2`)
+    .bind(key, results.at(-1)?.id ?? 'done')
     .run()
+  return results
+}
+
+/**
+ * Apply the third grading rules to the stored reports they might change, so their grades don't wait
+ * weeks for a re-check. Reports they leave alone only have the version noted. Returns how many changed.
+ */
+export async function regradeTouched(db: D1Database, limit = 10): Promise<number> {
+  const results = await nextInPass(db, 'regrade_3_position', `grading_version = 2 AND ${touchedByRules3('servers')}`, limit)
+  const statements: D1PreparedStatement[] = []
+  let changed = 0
+  for (const row of results) {
+    const bytes = row.report instanceof ArrayBuffer ? new Uint8Array(row.report) : Uint8Array.from(row.report)
+    const stored = JSON.parse(await gunzip(bytes)) as Report
+    const report = regrade(stored)
+    // Still at version 2: a re-check that saved a newer report in the meantime wins.
+    if (report.checks.every((c, i) => c === stored.checks[i])) {
+      statements.push(db.prepare(`UPDATE servers SET grading_version = 3 WHERE id = ?1 AND grading_version = 2`).bind(row.id))
+      continue
+    }
+    changed++
+    statements.push(
+      db.prepare(`UPDATE servers SET issues = ?2, grade = ?3, score = ?4, grading_version = 3, report = ?5 WHERE id = ?1 AND grading_version = 2`)
+        .bind(row.id, issuesOf(report), report.grade, report.score, await gzip(JSON.stringify(report))),
+    )
+  }
+  if (statements.length) await db.batch(statements)
+  return changed
+}
+
+/**
+ * Fill in what older servers' tools can do (see toolWrites in stats.ts), a few per cron run, writing
+ * one row per server plus the position. Returns how many it filled.
+ */
+export async function backfillToolWrites(db: D1Database, limit = 10): Promise<number> {
+  const results = await nextInPass(db, 'tool_writes_position', 'tool_writes IS NULL AND partial = 0 AND tools_count > 0', limit)
   const statements: D1PreparedStatement[] = []
   for (const row of results) {
     const bytes = row.report instanceof ArrayBuffer ? new Uint8Array(row.report) : Uint8Array.from(row.report)
