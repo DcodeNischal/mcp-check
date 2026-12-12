@@ -3,7 +3,7 @@
 // Meaning search is optional: without the AI and VECTORS bindings, or if either fails or runs
 // out of free quota, search falls back to keywords alone.
 import type { Report } from '../checks/types'
-import { S_COLUMNS } from './directory'
+import { narrowSql, S_COLUMNS, type Narrowing } from './directory'
 import { issuesOf, toolWrites } from './stats'
 import { GRADING_VERSION, regrade } from '../checks/grade'
 import { ensureSchema, gunzip, gzip, type DirectoryEntry } from './store'
@@ -90,9 +90,8 @@ export function matchedTool(words: string[], tools: string | null): string | und
 
 // --- searching -------------------------------------------------------------------------------
 
-export interface SearchQuery {
+export interface SearchQuery extends Narrowing {
   search: string
-  grade?: string
   sort?: 'relevance' | 'grade' | 'recent'
   page: number
   pageSize: number
@@ -108,13 +107,13 @@ export interface SearchResult {
 }
 
 /** Keyword matches, best first: every word first, then any word. */
-async function keywordIds(db: D1Database, words: string[], grade?: string): Promise<string[]> {
+async function keywordIds(db: D1Database, words: string[], narrow: Narrowing): Promise<string[]> {
   if (!words.length) return []
   // Column weights: id (not indexed), name, description, tools, url.
   const sql = `SELECT f.id FROM server_search f JOIN servers s ON s.id = f.id
-               WHERE server_search MATCH ?1 AND s.listed = 1 AND s.blocked = 0 ${grade ? 'AND s.grade = ?2' : ''}
+               WHERE server_search MATCH ?1 AND s.listed = 1 AND s.blocked = 0${narrowSql(narrow)}
                ORDER BY bm25(server_search, 0.0, 8.0, 3.0, 1.0, 4.0) LIMIT ${KEYWORD_LIMIT}`
-  const bind = (q: string) => db.prepare(sql).bind(...(grade ? [q, grade] : [q]))
+  const bind = (q: string) => db.prepare(sql).bind(q)
   const statements = [bind(ftsQuery(words, 'all'))]
   if (words.length > 1) statements.push(bind(ftsQuery(words, 'any')))
   const results = await db.batch<{ id: string }>(statements)
@@ -143,19 +142,19 @@ const GRADE_ORDER = (a: DirectoryEntry, b: DirectoryEntry) =>
 export async function searchServers(env: SearchEnv, q: SearchQuery): Promise<SearchResult> {
   await ensureSchema(env.DB)
   const words = queryWords(q.search)
-  const [keyword, meaning] = await Promise.all([keywordIds(env.DB, words, q.grade), meaningIds(env, q.search)])
+  const [keyword, meaning] = await Promise.all([keywordIds(env.DB, words, q), meaningIds(env, q.search)])
   const ranked = fuse(meaning?.length ? [keyword, meaning] : [keyword])
   const modes: SearchResult['modes'] = ['keyword', ...(meaning ? (['meaning'] as const) : [])]
   if (!ranked.length) return { servers: [], total: 0, modes }
 
-  // Load the matches, dropping anything unlisted since it was indexed and applying the grade filter
+  // Load the matches, dropping anything unlisted since it was indexed and applying the filters
   // to meaning matches (keyword matches were already filtered).
   const { results } = await env.DB
     // One primary-key lookup per match (see directoryPage for why not "id IN (...)").
     .prepare(`SELECT ${S_COLUMNS}, s.tools_text
               FROM json_each(?1) AS j CROSS JOIN servers AS s ON s.id = j.value
-              WHERE s.listed = 1 AND s.blocked = 0 ${q.grade ? 'AND s.grade = ?2' : ''}`)
-    .bind(...(q.grade ? [JSON.stringify(ranked), q.grade] : [JSON.stringify(ranked)]))
+              WHERE s.listed = 1 AND s.blocked = 0${narrowSql(q)}`)
+    .bind(JSON.stringify(ranked))
     .all<DirectoryEntry & { tools_text: string | null }>()
   const byId = new Map(results.map((r) => [r.id, r]))
   let rows = ranked.map((id) => byId.get(id)).filter((r) => r !== undefined)

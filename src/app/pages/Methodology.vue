@@ -63,7 +63,7 @@
         <a href="/api/stats/history" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/stats/history</a>.
         The directory itself is open too, a page at a time, at
         <a href="/api/servers?page=1" class="text-white underline decoration-white/30 underline-offset-4 hover:decoration-white">/api/servers?page=1</a>
-        (add <span class="font-mono text-white">grade=A</span> to filter, or <span class="font-mono text-white">sort=recent</span>).
+        (add <span class="font-mono text-white">grade=A</span>, <span class="font-mono text-white">open=1</span> for no sign-in or <span class="font-mono text-white">current=1</span> for the current spec to filter, or <span class="font-mono text-white">sort=recent</span>).
       </p>
     </section>
 

@@ -321,6 +321,41 @@ describe('directory pages', () => {
     const recent = await directoryPage(DB, { sort: 'recent', page: 2, pageSize: 2, pinnedUrl: URL_ })
     expect(recent.servers.map((s) => s.url)).toEqual(['https://s2.example.com/mcp', 'https://s1.example.com/mcp'])
   })
+
+  it('can be narrowed by what servers are like, and only offer filters that are ready', async () => {
+    const { directoryPage, offeredFilters, refreshSnapshot, sitemapEntries } = await import('../src/worker/directory')
+    const id = async (i: number) => serverId(`https://s${i}.example.com/mcp`)
+    raw.prepare(`UPDATE servers SET auth_required = 1 WHERE listed = 1`).run()
+    raw.prepare(`UPDATE servers SET auth_required = 0, spec_version = '2026-07-28', tool_writes = 0 WHERE id = ?`).run(await id(1))
+    raw.prepare(`UPDATE servers SET auth_required = 0, spec_version = '2025-06-18', tool_writes = 1 WHERE id = ?`).run(await id(3))
+    raw.prepare(`DELETE FROM settings WHERE key = 'tool_writes_position'`).run()
+    raw.prepare(`INSERT INTO settings (key, value) VALUES ('directory_snapshot', 'old format')`).run()
+
+    const snap = await refreshSnapshot(DB, URL_)
+    expect(snap.rows.length % 17).toBe(0)
+    expect(snap.recent.length / 4).toBe(snap.rows.length / 17)
+    expect(raw.prepare(`SELECT COUNT(*) AS n FROM settings WHERE key = 'directory_snapshot'`).get()).toEqual({ n: 0 })
+    // "Read-only" waits until every older server's tools have been read.
+    expect(snap.filters).toEqual(['open', 'current'])
+    raw.prepare(`INSERT INTO settings (key, value) VALUES ('tool_writes_position', 'done')`).run()
+    await refreshSnapshot(DB, URL_)
+    expect(await offeredFilters(DB)).toEqual(['open', 'current', 'readonly'])
+
+    const page = async (q: object) => {
+      const r = await directoryPage(DB, { sort: 'grade', page: 1, pageSize: 10, pinnedUrl: URL_, ...q })
+      return [r.total, ...r.servers.map((s) => s.url.slice(8, 10))]
+    }
+    expect(await page({ filters: ['open'] })).toEqual([2, 's3', 's1'])
+    expect(await page({ filters: ['open'], sort: 'recent' })).toEqual([2, 's3', 's1'])
+    expect(await page({ filters: ['open', 'readonly'] })).toEqual([1, 's1'])
+    expect(await page({ filters: ['open'], grade: 'F' })).toEqual([0])
+    // The total counts every match, not just the page.
+    expect(await page({ filters: ['open'], pageSize: 1, page: 2 })).toEqual([2, 's1'])
+
+    const entries = await sitemapEntries(DB, URL_)
+    expect(entries.find((e) => e.id === snap.rows.slice(0, 12))?.date).toMatch(/^20\d\d-\d\d-\d\d$/)
+    expect(entries).toContainEqual({ id: await id(1), date: '2026-12-02' })
+  })
 })
 
 
