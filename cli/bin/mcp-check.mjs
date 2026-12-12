@@ -393,6 +393,18 @@ var McpClient = class {
   callTool(name, args) {
     return this.request("tools/call", { name, arguments: args }, name);
   }
+  /**
+   * Send the request that connected once more, to time it again. Call it last: some servers drop the
+   * first session when a second one starts. Not for HTTP+SSE, where the stream would have to be reopened.
+   */
+  async connectAgain() {
+    if (this.era === "legacy-sse") return void 0;
+    if (this.era !== "legacy-streamable") return this.wire.post(this.url, this.modernBody("server/discover", {}), this.modernHeaders("server/discover"));
+    const again = await this.wire.post(this.url, this.body("initialize", this.initializeParams(this.version ?? LEGACY_VERSIONS[0])));
+    const sessionId = again.exchange.responseHeaders["mcp-session-id"];
+    if (sessionId && sessionId !== this.sessionId) await this.wire.request("DELETE", this.url, { ...this.legacyHeaders(), "Mcp-Session-Id": sessionId });
+    return again;
+  }
   /** End the session politely (legacy streamable) or drop the stream (SSE). */
   async close() {
     if (this.era === "legacy-streamable" && this.sessionId) {
@@ -985,7 +997,7 @@ async function runCheck(rawUrl, opts = {}) {
       report.auth = auth.summary;
       checks.push(...auth.checks);
       checks.push(info("tools.listed", "tools", "Tools listed", "This server requires sign-in. Sign in to inspect and grade its tools."));
-      checks.push(...leakCheck(client.log), speedCheck("performance.connect", "Connection speed", client.log[0], vantage));
+      checks.push(...leakCheck(client.log), await connectSpeedCheck(client, client.log[0], vantage));
       report.partial = true;
       return finish(report, checks, started);
     }
@@ -996,7 +1008,6 @@ async function runCheck(rawUrl, opts = {}) {
     }
     checks.push(...protocolChecks(conn, client.log));
     const connected = conn.era === "modern" ? client.log.find((e) => e.rpcMethod === "server/discover" && e.status === 200) : client.log.find((e) => e.rpcMethod === "initialize" && !e.error);
-    checks.push(speedCheck("performance.connect", "Connection speed", connected, vantage));
     const caps = conn.capabilities;
     const declares = (key) => !caps || key in caps;
     if (declares("tools")) {
@@ -1025,6 +1036,7 @@ async function runCheck(rawUrl, opts = {}) {
     }
     checks.push(...await probeChecks(client));
     checks.push(...leakCheck(client.log));
+    checks.push(await connectSpeedCheck(client, connected, vantage));
     checks.push(info("auth.public", "auth", "Sign-in", authenticated ? "Checked with the credentials you provided." : "No sign-in required: anyone with the URL can use this server."));
     return finish(report, checks, started);
   } finally {
@@ -1162,10 +1174,21 @@ ${typeof err.data === "string" ? err.data : JSON.stringify(err.data ?? "")}`);
   if (!texts.length) return [info("security.error-leaks", "security", "Errors don't leak internals", "No error responses to inspect.")];
   return [hits.size ? { id: "security.error-leaks", category: "security", title: "Errors don't leak internals", status: "fail", weight: 2, detail: `Error responses expose ${[...hits].join(", ")}.`, fix: "Return short error messages to clients and log the details on the server." } : { id: "security.error-leaks", category: "security", title: "Errors don't leak internals", status: "pass", weight: 2, detail: `${texts.length} error response${texts.length === 1 ? "" : "s"} checked; none expose stack traces or file paths.` }];
 }
+var SLOW_MS = 1e3;
+async function connectSpeedCheck(client, first, vantage) {
+  const check = speedCheck("performance.connect", "Connection speed", first, vantage);
+  if (!first || first.status === void 0 || first.ms < SLOW_MS) return check;
+  const again = (await client.connectAgain())?.exchange;
+  if (!again || again.error || again.status !== first.status || hasResult(again) !== hasResult(first)) return check;
+  const best = again.ms < first.ms ? again : first;
+  const other = best === again ? first : again;
+  return { ...speedCheck("performance.connect", "Connection speed", best, vantage), detail: `${best.ms} ms, measured from ${vantage}. The faster of two tries; the other took ${other.ms} ms.` };
+}
+var hasResult = (e) => e.messages.some((m) => isObject(m) && "result" in m);
 function speedCheck(id, title, exchange, vantage) {
   if (!exchange || exchange.status === void 0) return info(id, "performance", title, "Not measured.");
   const ms = exchange.ms;
-  const status = ms < 1e3 ? "pass" : ms < 3e3 ? "warn" : "fail";
+  const status = ms < SLOW_MS ? "pass" : ms < 3e3 ? "warn" : "fail";
   return { id, category: "performance", title, status, weight: id === "performance.connect" ? 2 : 1, detail: `${ms} ms, measured from ${vantage}.`, ...status !== "pass" ? { fix: "Responses over a second slow down every agent turn that uses this server." } : {} };
 }
 function info(id, category, title, detail) {

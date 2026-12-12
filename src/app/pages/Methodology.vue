@@ -131,6 +131,14 @@ const groups = [
     ],
   },
   {
+    name: 'Speed',
+    note: 'Measured from Cloudflare’s network, or from your machine on the command line.',
+    checks: [
+      { id: 'performance.connect', title: 'Connection speed', weight: 2, what: 'Connecting in under a second passes, under three warns, slower fails. A slow connection is timed twice and the faster one counts.' },
+      { id: 'performance.list', title: 'tools/list speed', weight: 1, what: 'Same limits for listing tools, timed once.' },
+    ],
+  },
+  {
     name: 'Sign-in',
     note: 'Only for servers that require sign-in, following the spec’s discovery path step by step.',
     checks: [
@@ -144,7 +152,7 @@ const groups = [
 ]
 
 const sources = [
-  { path: 'src/checks/run.ts', what: 'protocol and security checks' },
+  { path: 'src/checks/run.ts', what: 'protocol, security and speed checks' },
   { path: 'src/checks/tools.ts', what: 'tool checks' },
   { path: 'src/checks/auth.ts', what: 'sign-in checks' },
   { path: 'src/checks/grade.ts', what: 'score, grade bands and the B cap' },

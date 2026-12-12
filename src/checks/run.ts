@@ -63,7 +63,7 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
       report.auth = auth.summary
       checks.push(...auth.checks)
       checks.push(info('tools.listed', 'tools', 'Tools listed', 'This server requires sign-in. Sign in to inspect and grade its tools.'))
-      checks.push(...leakCheck(client.log), speedCheck('performance.connect', 'Connection speed', client.log[0], vantage))
+      checks.push(...leakCheck(client.log), await connectSpeedCheck(client, client.log[0], vantage))
       report.partial = true
       return finish(report, checks, started)
     }
@@ -79,7 +79,6 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
     const connected = conn.era === 'modern'
       ? client.log.find((e) => e.rpcMethod === 'server/discover' && e.status === 200)
       : client.log.find((e) => e.rpcMethod === 'initialize' && !e.error)
-    checks.push(speedCheck('performance.connect', 'Connection speed', connected, vantage))
 
     // Lists: only what the server says it supports (or everything, if it declares nothing).
     const caps = conn.capabilities
@@ -111,6 +110,7 @@ export async function runCheck(rawUrl: string, opts: CheckOptions = {}): Promise
 
     checks.push(...(await probeChecks(client)))
     checks.push(...leakCheck(client.log))
+    checks.push(await connectSpeedCheck(client, connected, vantage))
     checks.push(info('auth.public', 'auth', 'Sign-in', authenticated ? 'Checked with the credentials you provided.' : 'No sign-in required: anyone with the URL can use this server.'))
     return finish(report, checks, started)
   } finally {
@@ -290,10 +290,30 @@ function leakCheck(log: Exchange[]): CheckResult[] {
     : { id: 'security.error-leaks', category: 'security', title: 'Errors don\'t leak internals', status: 'pass', weight: 2, detail: `${texts.length} error response${texts.length === 1 ? '' : 's'} checked; none expose stack traces or file paths.` }]
 }
 
+/** Anything slower than this doesn't pass. */
+const SLOW_MS = 1000
+
+/**
+ * A slow connection is timed twice and the faster one counts, so a single slow moment doesn't change the
+ * grade. The second only counts if the server gave the same kind of answer: a quick refusal isn't speed.
+ * Runs after the other checks, because connecting again can end the session they use.
+ */
+async function connectSpeedCheck(client: McpClient, first: Exchange | undefined, vantage: string): Promise<CheckResult> {
+  const check = speedCheck('performance.connect', 'Connection speed', first, vantage)
+  if (!first || first.status === undefined || first.ms < SLOW_MS) return check
+  const again = (await client.connectAgain())?.exchange
+  if (!again || again.error || again.status !== first.status || hasResult(again) !== hasResult(first)) return check
+  const best = again.ms < first.ms ? again : first
+  const other = best === again ? first : again
+  return { ...speedCheck('performance.connect', 'Connection speed', best, vantage), detail: `${best.ms} ms, measured from ${vantage}. The faster of two tries; the other took ${other.ms} ms.` }
+}
+
+const hasResult = (e: Exchange) => e.messages.some((m) => isObject(m) && 'result' in m)
+
 function speedCheck(id: string, title: string, exchange: Exchange | undefined, vantage: string): CheckResult {
   if (!exchange || exchange.status === undefined) return info(id, 'performance', title, 'Not measured.')
   const ms = exchange.ms
-  const status: Status = ms < 1000 ? 'pass' : ms < 3000 ? 'warn' : 'fail'
+  const status: Status = ms < SLOW_MS ? 'pass' : ms < 3000 ? 'warn' : 'fail'
   return { id, category: 'performance', title, status, weight: id === 'performance.connect' ? 2 : 1, detail: `${ms} ms, measured from ${vantage}.`, ...(status !== 'pass' ? { fix: 'Responses over a second slow down every agent turn that uses this server.' } : {}) }
 }
 

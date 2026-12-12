@@ -131,6 +131,54 @@ describe('graded reports', () => {
     expect(byId(r, 'performance.connect')?.status).toBe('warn')
   }, 30_000)
 
+  describe('a slow first connection', () => {
+    // Delays the first request that connects; `then` can change how the second one is answered.
+    const slowOnce = (server: typeof fetch, method: string, then?: () => Response) => {
+      const asked: string[] = []
+      let connects = 0
+      const f = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const body = String(init?.body ?? '')
+        asked.push(init?.method === 'DELETE' ? 'DELETE' : (/"method":"([^"]+)"/.exec(body)?.[1] ?? ''))
+        if (body.includes(`"${method}"`) && !new Headers(init?.headers).get('Origin')) {
+          if (++connects === 1) await new Promise((r) => setTimeout(r, 1100))
+          else if (then) return then()
+        }
+        return server(input, init)
+      }) as typeof fetch
+      return { f, asked }
+    }
+
+    it('is timed again, and the faster try counts', async () => {
+      const { f } = slowOnce(asFetch(modernServer()), 'server/discover')
+      const r = await runCheck(URL_, { fetch: f })
+      expect(byId(r, 'performance.connect')).toMatchObject({ status: 'pass', detail: expect.stringMatching(/faster of two tries; the other took 1\d{3} ms/) })
+      expect(byId(r, 'performance.connect')?.fix).toBeUndefined()
+      expect(r.checks.filter((c) => c.id === 'performance.connect')).toHaveLength(1)
+    })
+    it('is timed again on older servers, after every check that needs the session', async () => {
+      const { f, asked } = slowOnce(asFetch(legacyStreamableServer()), 'initialize')
+      const r = await runCheck(URL_, { fetch: f })
+      expect(byId(r, 'performance.connect')?.status).toBe('pass')
+      expect(asked.slice(asked.lastIndexOf('initialize') + 1).filter((m) => m !== 'DELETE')).toEqual([])
+    })
+    it('is timed again on servers that need sign-in', async () => {
+      const { f } = slowOnce(asFetch(protectedServer()), 'server/discover')
+      const r = await runCheck(URL_, { fetch: f })
+      expect(r.partial).toBe(true)
+      expect(byId(r, 'performance.connect')?.status).toBe('pass')
+    })
+    it('keeps the first time when the second try is refused', async () => {
+      const { f } = slowOnce(asFetch(modernServer()), 'server/discover', () => new Response('slow down', { status: 429 }))
+      expect(byId(await runCheck(URL_, { fetch: f }), 'performance.connect')).toMatchObject({ status: 'warn', detail: expect.not.stringContaining('two tries') })
+    })
+    it('isn’t repeated when the first try is fast', async () => {
+      const asked: string[] = []
+      const base = asFetch(legacyStreamableServer())
+      await runCheck(URL_, { fetch: (async (input: RequestInfo | URL, init?: RequestInit) => { asked.push(String(init?.body ?? '')); return base(input, init) }) as typeof fetch })
+      expect(asked.filter((b) => b.includes('"initialize"'))).toHaveLength(1)
+    })
+  })
+
   it('reports an unreachable server as F with a clear reason', async () => {
     const r = await runCheck(URL_, { fetch: asFetch(async () => new Response('nope', { status: 404, headers: { 'content-type': 'text/plain' } })) })
     expect(r.connected).toBe(false)
