@@ -187,7 +187,7 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
   const done = await db.prepare(`SELECT value FROM settings WHERE key = 'backfill_done'`).first<string>('value')
   if (done === String(GRADING_VERSION)) return 0
   const { results } = await db
-    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < ?2 OR (tool_writes IS NULL AND partial = 0 AND tools_count > 0)) AND listed = 1 AND blocked = 0 LIMIT ?1`)
+    .prepare(`SELECT id, report FROM servers WHERE (tools_text IS NULL OR issues IS NULL OR grading_version < ?2) AND listed = 1 AND blocked = 0 LIMIT ?1`)
     .bind(limit, GRADING_VERSION)
     .all<{ id: string; report: ArrayBuffer | number[] }>()
   if (!results.length) {
@@ -206,6 +206,36 @@ export async function backfillToolsText(db: D1Database, limit = 10): Promise<num
   }
   await db.batch(statements)
   return results.length
+}
+
+/**
+ * Fill in what older servers' tools can do (see toolWrites in stats.ts), a few per cron run, in one
+ * pass over the directory. The pass remembers where it got to, so a run reads only the next few
+ * servers instead of scanning for gaps, and it writes one row per server plus its position. The
+ * position moves before the reports are unpacked: a batch that runs out of CPU is skipped, and
+ * filled when those servers are re-checked, rather than tried forever. Returns how many it filled.
+ */
+export async function backfillToolWrites(db: D1Database, limit = 10): Promise<number> {
+  await ensureSchema(db)
+  const position = (await db.prepare(`SELECT value FROM settings WHERE key = 'tool_writes_position'`).first<string>('value')) ?? ''
+  if (position === 'done') return 0
+  const { results } = await db
+    .prepare(`SELECT id, report FROM servers WHERE id > ?1 AND tool_writes IS NULL AND partial = 0 AND tools_count > 0 ORDER BY id LIMIT ?2`)
+    .bind(position, limit)
+    .all<{ id: string; report: ArrayBuffer | number[] }>()
+  await db
+    .prepare(`INSERT INTO settings (key, value) VALUES ('tool_writes_position', ?1) ON CONFLICT (key) DO UPDATE SET value = ?1`)
+    .bind(results.at(-1)?.id ?? 'done')
+    .run()
+  const statements: D1PreparedStatement[] = []
+  for (const row of results) {
+    const bytes = row.report instanceof ArrayBuffer ? new Uint8Array(row.report) : Uint8Array.from(row.report)
+    const writes = toolWrites(JSON.parse(await gunzip(bytes)) as Report)
+    // Still empty: a re-check that saved a newer answer in the meantime wins.
+    if (writes !== null) statements.push(db.prepare(`UPDATE servers SET tool_writes = ?2 WHERE id = ?1 AND tool_writes IS NULL`).bind(row.id, writes))
+  }
+  if (statements.length) await db.batch(statements)
+  return statements.length
 }
 
 /** Embed servers whose text changed since they were last embedded. */

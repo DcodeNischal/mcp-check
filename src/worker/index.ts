@@ -17,7 +17,7 @@ import { rateKey, targetKey, withinLimit } from './ratelimit'
 import { directoryPage, refreshSnapshotIfDue, sitemapEntries } from './directory'
 import { looksSecret } from '../security/secret-url'
 import { refreshStatsIfDue, statsHistory, storedStats } from './stats'
-import { backfillToolsText, embedPending, searchServers } from './search'
+import { backfillToolsText, backfillToolWrites, embedPending, searchServers } from './search'
 import { blockServer, canonicalUrl, dueForRecheck, listedIds, listServers, loadGrade, loadReport, PAGE_SIZE, recordFailure, saveReport, serverId, serverUrl, signReport, verifyReceipt } from './store'
 import { checkTarget, reserveZone } from '../security/target'
 import { verifyTurnstile, type TurnstileEnv } from './turnstile'
@@ -498,7 +498,7 @@ async function withMeta(env: Env, requestUrl: string, m: { title: string; descri
 }
 
 // The cron trigger fires every five minutes. Each run, while today's budgets last (see budget.ts):
-// 1. embeds changed servers for search;
+// 1. embeds changed servers for search, and fills in what a few older servers' tools can do;
 // 2. once an hour: tool text for older reports, the stats and directory snapshot when due, expired
 //    sign-ins and private links, MCP Check's own server; and once a day, old alert events;
 // 3. reads one page of the registry while a (weekly) sync is in progress;
@@ -528,6 +528,15 @@ async function tick(rawEnv: Env) {
     await embedPending(env).then(
       (n) => n && console.log('embedded', n),
       (err) => console.error('embedding failed', String(err)),
+    )
+    // Unpacking reports takes CPU, so this runs in its own invocation. It stops once every server is done.
+    const writes = env.CHECKER ? env.CHECKER.backfillWrites() : backfillToolWrites(env.DB).then((n) => ({ n, rows: 0 }))
+    await Promise.resolve(writes).then(
+      (r) => {
+        meter.rows += r.rows
+        if (r.n) console.log('tool writes filled', r.n)
+      },
+      (err) => console.error('tool writes backfill failed', String(err)),
     )
     if (hourly) {
       // Unpacking older reports takes CPU, so it runs in its own invocation.
@@ -621,6 +630,13 @@ export class Checker extends WorkerEntrypoint<Env> {
   async backfill(): Promise<{ n: number; rows: number }> {
     const meter = new WriteMeter()
     const n = await backfillToolsText(meter.db(this.env.DB))
+    return { n, rows: meter.rows }
+  }
+
+  /** Fill in what a few older servers' tools can do. */
+  async backfillWrites(): Promise<{ n: number; rows: number }> {
+    const meter = new WriteMeter()
+    const n = await backfillToolWrites(meter.db(this.env.DB))
     return { n, rows: meter.rows }
   }
 

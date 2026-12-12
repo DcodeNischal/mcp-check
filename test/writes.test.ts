@@ -11,6 +11,7 @@ import { consumeChallenge, createChallenge } from '../src/worker/owners'
 import { loadPrivateReport, savePrivateReport } from '../src/worker/private'
 import { nextCandidates, syncStep } from '../src/worker/registry'
 import { directoryStats, refreshStatsIfDue, statsHistory, toolWrites } from '../src/worker/stats'
+import { backfillToolWrites } from '../src/worker/search'
 import { saveReport, serverId } from '../src/worker/store'
 
 /** Just enough of the D1 API over node:sqlite for the code under test. */
@@ -430,5 +431,31 @@ describe('what a server’s tools can do', () => {
     raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
     await refreshStatsIfDue(DB)
     expect((await statsHistory(DB)).length).toBe(history.length)
+  })
+
+  it('is filled in for older servers in one pass, writing only the missing value', async () => {
+    const urls = ['https://b1.example/mcp', 'https://b2.example/mcp', 'https://b3.example/mcp']
+    for (const url of urls) {
+      await saveReport(DB, await serverId(url), url, report({ url, tools: [tool({ readOnlyHint: true })], checkedAt: '2026-12-01T00:00:00.000Z' }), { list: true })
+    }
+    raw.prepare(`UPDATE servers SET tool_writes = NULL WHERE url LIKE 'https://b%.example/mcp'`).run()
+    raw.prepare(`DELETE FROM settings WHERE key = 'tool_writes_position'`).run()
+    const missing = () => (raw.prepare(`SELECT COUNT(*) AS n FROM servers WHERE tool_writes IS NULL AND partial = 0 AND tools_count > 0`).get() as { n: number }).n
+    const total = missing()
+    expect(total).toBeGreaterThanOrEqual(3)
+
+    // One row per server and one for the position: the search index and embeddings are left alone.
+    const before = raw.prepare(`SELECT total_changes() AS n`).get() as { n: number }
+    expect(await backfillToolWrites(DB, 2)).toBe(2)
+    const after = raw.prepare(`SELECT total_changes() AS n`).get() as { n: number }
+    expect(after.n - before.n).toBe(3)
+    expect(missing()).toBe(total - 2)
+
+    // Later runs carry on from there, then stop for good.
+    for (let i = 0; i < total; i++) await backfillToolWrites(DB, 2)
+    expect(missing()).toBe(0)
+    expect(raw.prepare(`SELECT DISTINCT tool_writes FROM servers WHERE url LIKE 'https://b%.example/mcp'`).all()).toEqual([{ tool_writes: 0 }])
+    expect(raw.prepare(`SELECT value FROM settings WHERE key = 'tool_writes_position'`).get()).toEqual({ value: 'done' })
+    expect(await backfillToolWrites(DB, 2)).toBe(0)
   })
 })
