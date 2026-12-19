@@ -499,14 +499,37 @@ describe('what a server’s tools can do', () => {
     expect(stats.originOpen).toMatchObject({ canWrite: 1, unannotated: 1, readOnly: 1, unknown: 0 })
     expect(stats.originOpen!.total).toBeGreaterThanOrEqual(3)
 
-    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
     expect(await refreshStatsIfDue(DB)).toBe(true)
     const history = await statsHistory(DB)
     expect(history.at(-1)).toMatchObject({ day: new Date().toISOString().slice(0, 10), listed: stats.listed, originOpen: stats.originOpen })
     // A second refresh the same day rewrites the day's row rather than adding one.
-    raw.prepare(`DELETE FROM settings WHERE key = 'directory_stats'`).run()
-    await refreshStatsIfDue(DB)
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
+    expect(await refreshStatsIfDue(DB)).toBe(true)
     expect((await statsHistory(DB)).length).toBe(history.length)
+  })
+
+  it('are counted once a day, and a refresh that fails isn’t retried until the next day', async () => {
+    raw.prepare(`DELETE FROM settings WHERE key LIKE 'directory_stats%'`).run()
+    let counts = 0
+    let broken = true
+    const flaky = {
+      prepare: (sql: string) => DB.prepare(sql),
+      batch: async (statements: D1PreparedStatement[]) => {
+        counts++
+        if (broken) throw new Error('run died')
+        return DB.batch(statements)
+      },
+    } as unknown as D1Database
+    const day = Date.parse('2026-12-19T04:00:00.000Z')
+    const hour = 3_600_000
+    await expect(refreshStatsIfDue(flaky, day)).rejects.toThrow('run died')
+    for (let h = 1; h < 20; h++) expect(await refreshStatsIfDue(flaky, day + h * hour)).toBe(false)
+    expect(counts).toBe(1)
+
+    broken = false
+    expect(await refreshStatsIfDue(flaky, day + 20 * hour)).toBe(true)
+    expect(await refreshStatsIfDue(flaky, day + 21 * hour)).toBe(false)
   })
 
   it('is filled in for older servers in one pass, writing only the missing value', async () => {
