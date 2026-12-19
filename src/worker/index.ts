@@ -555,14 +555,25 @@ async function tick(rawEnv: Env) {
         },
         (err) => console.error('backfill failed', String(err)),
       )
-      await refreshSnapshotIfDue(env.DB, OWN_MCP_URL).catch((err) => console.error('directory snapshot failed', String(err)))
+      // Counting and sorting the whole directory, each in its own invocation with its own CPU budget.
+      const snapshot = env.CHECKER ? env.CHECKER.refreshSnapshot() : refreshSnapshotIfDue(env.DB, OWN_MCP_URL).then((done) => ({ done, rows: 0 }))
+      await Promise.resolve(snapshot).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.done) console.log('directory snapshot refreshed')
+        },
+        (err) => console.error('directory snapshot failed', String(err)),
+      )
       await purgeExpiredSignIns(env.DB).catch((err) => console.error('sign-in purge failed', String(err)))
       await purgeExpiredPrivateReports(env.DB).catch((err) => console.error('private report purge failed', String(err)))
       await checkOwnServer(env).catch((err) => console.error('own server check failed', String(err)))
       if (now.getUTCHours() === 0) await pruneEvents(env.DB).catch((err) => console.error('event prune failed', String(err)))
-      // Last of the hourly work: it's the heaviest, and if the run dies here the rest is already done.
-      await refreshStatsIfDue(env.DB).then(
-        (done) => done && console.log('stats refreshed'),
+      const stats = env.CHECKER ? env.CHECKER.refreshStats() : refreshStatsIfDue(env.DB).then((done) => ({ done, rows: 0 }))
+      await Promise.resolve(stats).then(
+        (r) => {
+          meter.rows += r.rows
+          if (r.done) console.log('stats refreshed')
+        },
         (err) => console.error('stats failed', String(err)),
       )
     }
@@ -656,6 +667,20 @@ export class Checker extends WorkerEntrypoint<Env> {
     const meter = new WriteMeter()
     const n = await regradeTouched(meter.db(this.env.DB))
     return { n, rows: meter.rows }
+  }
+
+  /** Rebuild the directory snapshot if it's due. */
+  async refreshSnapshot(): Promise<{ done: boolean; rows: number }> {
+    const meter = new WriteMeter()
+    const done = await refreshSnapshotIfDue(meter.db(this.env.DB), OWN_MCP_URL)
+    return { done, rows: meter.rows }
+  }
+
+  /** Recount the directory stats if today's count hasn't been tried yet. */
+  async refreshStats(): Promise<{ done: boolean; rows: number }> {
+    const meter = new WriteMeter()
+    const done = await refreshStatsIfDue(meter.db(this.env.DB))
+    return { done, rows: meter.rows }
   }
 
   /** Send queued webhook deliveries. */
